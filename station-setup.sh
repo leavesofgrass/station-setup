@@ -7,9 +7,11 @@
 # from one station profile. The first run asks what you want and all the
 # questions, then installs. Run it again to change any setting.
 #
-# Usage: ./station-setup.sh [--plain] [--dry-run] [--help]
+# Usage: ./station-setup.sh [--plain] [--dry-run] [--session] [--help]
 #   --plain    plain text questions, no menus or art; best with a screen reader
 #   --dry-run  show every command instead of running it; changes nothing
+#   --session  open the station session in tmux, or go back to it
+#   --session-close  close the station session; services keep running
 #
 # Nothing here runs as root. sudo is used only for pacman, the AUR helper,
 # joining the uucp group for serial ports and turning on clock sync, and each
@@ -389,6 +391,7 @@ status_box() {
     echo "Rig control: $(rig_status)"
     echo "Clock: $(clock_status)"
     for id in "${PROGRAMS[@]}"; do echo "$(prog_name "$id"): $(prog_status "$id")"; done
+    echo "Station session: $(session_status)"
     case ":$PATH:" in *":$BIN_DIR:"*) echo "PATH: includes $BIN_DIR" ;; *) echo "PATH: $BIN_DIR is not on it; open a new terminal after setup" ;; esac
     [[ -f $STATION_CONF ]] && echo "Station profile: $STATION_CONF"
   } >"$out"
@@ -455,6 +458,7 @@ sys_pkgs() {
     fedora:rust) echo rust cargo ;;
     arch:hamlib | fedora:hamlib) echo hamlib ;;
     debian:hamlib) echo libhamlib-utils ;;
+    *:tmux) echo tmux ;;
   esac
 }
 
@@ -638,6 +642,7 @@ report_save() {
     echo "Clock: $(clock_status)"
     local id
     for id in "${PROGRAMS[@]}"; do echo "$(prog_short "$id"): $(prog_status "$id")"; done
+    echo "Station session: $(session_status); $(tmux -V 2>/dev/null || echo "no tmux")"
     echo
     echo "The last 60 lines of the newest log:"
     # The run before this one, where a problem most likely happened.
@@ -2540,13 +2545,502 @@ rig_menu() {
   done
 }
 
+# ---------------------------------------------------------------- the station session, in tmux
+# One tmux session for the station: a window for each program set up here,
+# and a plain shell. Every key is Ctrl+B and then one letter, bound to a
+# window's name, never to its place. The session never keys a radio and never
+# connects to a rig control port: on some daemons, leaving the port unkeys the
+# radio. It reads state only from the service manager, the process list and
+# the socket table. Lines it prints are 40 characters or fewer.
+
+SESSION_SOCKET="station-setup"
+SESSION_TMUX_MIN="3.2"
+SESSION_WINDOWS=(shell rig xara pat wsjtx js8call fldigi direwolf)
+SESSION_MADE="@station_made"
+SELF=""
+
+# tmux on the session's own server. -f /dev/null: no tmux settings file is read,
+# so your own tmux settings do not apply here, and your own tmux is not touched.
+tmx() { tmux -L "$SESSION_SOCKET" -f /dev/null "$@"; }
+# The same, for a call that changes something: a dry run shows it instead.
+trun() { run tmux -L "$SESSION_SOCKET" -f /dev/null "$@"; }
+
+# The fixed key for each window, after Ctrl+B.
+session_key() {
+  case $1 in
+    shell) echo s ;; rig) echo r ;; xara) echo x ;; pat) echo m ;;
+    wsjtx) echo w ;; js8call) echo j ;; fldigi) echo f ;; direwolf) echo a ;;
+  esac
+}
+
+# What each window is, in a few words.
+session_what() {
+  case $1 in
+    shell) echo "the shell window" ;; rig) echo "rig control" ;; xara) echo "xara, the modem" ;;
+    pat) echo "Pat, Winlink email" ;; wsjtx) echo "WSJT-X, for FT8" ;; js8call) echo "JS8Call" ;;
+    fldigi) echo "fldigi" ;; direwolf) echo "Direwolf, for APRS" ;;
+  esac
+}
+
+# The user service behind a window, if it has one.
+session_unit() {
+  case $1 in rig) echo rigctld ;; xara) echo xara ;; pat) echo pat-web ;; direwolf) echo direwolf ;; esac
+}
+
+# The session is named for the station: the call sign in small letters.
+session_name() {
+  local n=${P_CALL,,}
+  n=${n//[^a-z0-9]/-}
+  printf '%s' "${n:-station}"
+}
+
+# Whether a window belongs in the session: the program was set up here.
+session_wanted() {
+  case $1 in
+    shell) return 0 ;;
+    rig) [[ -n $P_RIG_MODEL ]] ;;
+    xara) [[ -f $XARA_CONF ]] && { [[ -x $BIN_DIR/xara ]] || have xara; } ;;
+    pat) [[ -f $PAT_CONF ]] && pat_installed ;;
+    wsjtx | js8call | fldigi | direwolf) prog_installed "$1" && [[ -f $(prog_conf "$1") ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+session_windows_wanted() {
+  local w
+  for w in "${SESSION_WINDOWS[@]}"; do session_wanted "$w" && printf '%s\n' "$w"; done
+  return 0
+}
+
+# The keys, one a line, key first. The same words are the notes tmux lists.
+session_keys_text() {
+  local w
+  for w in "${SESSION_WINDOWS[@]}"; do echo "Ctrl+B then $(session_key "$w"): $(session_what "$w")."; done
+  echo "Ctrl+B then l: list the windows."
+  echo "Ctrl+B then k: list the keys."
+  echo "Ctrl+B then n: the next window."
+  echo "Ctrl+B then p: the previous window."
+  echo "Ctrl+B then d: leave. It runs on."
+  echo "Ctrl+B then [: read back. q ends it."
+  echo "Ctrl+B twice: send Ctrl+B on."
+}
+
+session_status() {
+  have tmux || { echo "tmux not installed"; return; }
+  local name n
+  name=$(session_name)
+  if tmx has-session -t "=$name" 2>/dev/null; then
+    n=$(tmx list-windows -t "=$name" -F x 2>/dev/null | wc -l)
+    echo "running, $n windows"
+  else
+    echo "not running"
+  fi
+}
+
+session_tmux_version() { tmux -V 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1; }
+
+# tmux-256color when this system knows it, else screen, which every system knows.
+session_term() {
+  if have infocmp && infocmp tmux-256color >/dev/null 2>&1; then echo tmux-256color; else echo screen; fi
+}
+
+# The bindings for one window's key. A window that is not set up still has its
+# key, which says so, so the keys are the same on every station.
+session_bind_window() {
+  local w=$1 k
+  k=$(session_key "$w")
+  if session_wanted "$w"; then
+    S_CMD+=(";" bind-key -N "$(session_what "$w")." -T prefix "$k" select-window -t ":=$w" '\;' display-message "Window: $w")
+  else
+    S_CMD+=(";" bind-key -N "$w: not set up." -T prefix "$k" display-message "No $w window. Not set up.")
+  fi
+}
+
+# One window: its program is this script, showing that window.
+session_add_window() {
+  local name=$1 w=$2
+  S_CMD+=(";" new-window -d -t "=$name:" -n "$w" bash "$SELF" "--window=$w")
+  S_CMD+=(";" set-option -w -t "=$name:=$w" @station_key "$(session_key "$w")")
+}
+
+# The whole opening, as one tmux call. The session is made first, holding a
+# stand-in window, so a second start is refused before anything is set. Then
+# the options and keys, then the windows, which get the options. Last, a mark
+# that the opening is whole.
+session_opening() {
+  local name=$1 w
+  S_CMD=(new-session -d -s "$name" -n opening -x 80 -y 24 sleep 86400)
+  local opt
+  for opt in "status off" "monitor-activity off" "monitor-bell off" "monitor-silence 0" \
+    "activity-action none" "bell-action none" "visual-activity off" "visual-bell off" \
+    "history-limit 20000" "focus-events on" "mouse off" "escape-time 25" "remain-on-exit on" \
+    "allow-rename off" "automatic-rename off" "set-titles off" "display-time 4000" "mode-keys emacs" \
+    "default-terminal $(session_term)"; do
+    # shellcheck disable=SC2086
+    S_CMD+=(";" set-option -g $opt)
+  done
+  S_CMD+=(";" unbind-key -a -T root ";" unbind-key -a -T prefix)
+  for w in "${SESSION_WINDOWS[@]}"; do session_bind_window "$w"; done
+  S_CMD+=(";" bind-key -N "list the windows." -T prefix l list-windows -F "#{window_name}: Ctrl+B then #{@station_key}#{?window_active,. You are here,}.")
+  S_CMD+=(";" bind-key -N "list the keys." -T prefix k list-keys -N -T prefix -P "Ctrl+B then ")
+  S_CMD+=(";" bind-key -N "the next window." -T prefix n next-window '\;' display-message "Window: #{window_name}")
+  S_CMD+=(";" bind-key -N "the previous window." -T prefix p previous-window '\;' display-message "Window: #{window_name}")
+  S_CMD+=(";" bind-key -N "leave. It runs on." -T prefix d detach-client)
+  S_CMD+=(";" bind-key -N "read back. q ends it." -T prefix "[" copy-mode)
+  S_CMD+=(";" bind-key -N "send Ctrl+B on." -T prefix C-b send-prefix)
+  while IFS= read -r w; do session_add_window "$name" "$w"; done < <(session_windows_wanted)
+  S_CMD+=(";" kill-window -t "=$name:=opening")
+  S_CMD+=(";" select-window -t "=$name:=shell")
+  S_CMD+=(";" set-option -t "=$name" "$SESSION_MADE" 1)
+}
+
+# What keeps running outside the session: services and programs. Says nothing
+# about what it cannot read.
+session_running_report() {
+  local w unit p any=0
+  for w in rig xara pat direwolf; do
+    unit=$(session_unit "$w")
+    if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+      any=1
+      case $w in
+        xara | direwolf) say "Running: $unit. It can transmit." ;;
+        *) say "Running: $unit." ;;
+      esac
+    fi
+  done
+  for p in wsjtx js8call fldigi; do
+    if session_proc_running "$p"; then any=1; say "Running: $(prog_short "$p"). It can transmit."; fi
+  done
+  [[ $any -eq 1 ]] || say "No radio program is running."
+  return 0
+}
+
+# Ask tmux whether a session is whole. A session without the mark was left half made.
+session_made() { [[ $(tmx show-options -q -v -t "=$1" "$SESSION_MADE" 2>/dev/null) == 1 ]]; }
+
+# On going back to a session: start again any window whose program ended, and
+# add a window for a program set up since the session started.
+session_refresh() {
+  local name=$1 w dead have_w=" "
+  while read -r w dead; do
+    [[ -n $w ]] || continue
+    have_w+="$w "
+    if [[ $dead == 1 ]]; then
+      trun respawn-window -t "=$name:=$w" && pass "The $w window started again."
+    fi
+  done < <(tmx list-panes -s -t "=$name" -F '#{window_name} #{pane_dead}' 2>/dev/null)
+  while IFS= read -r w; do
+    [[ $have_w == *" $w "* ]] && continue
+    S_CMD=()
+    session_add_window "$name" "$w"
+    session_bind_window "$w"
+    trun "${S_CMD[@]:1}" && pass "The $w window is added."
+  done < <(session_windows_wanted)
+  return 0
+}
+
+# Start the station session, or go back to it.
+session_open() {
+  local name ver w out
+  if [[ -n ${TMUX:-} ]]; then
+    if [[ ${TMUX%%,*} == */$SESSION_SOCKET ]]; then note "You are in the station session."
+    else fail "Inside tmux. Leave it first."; fi
+    return 1
+  fi
+  if ! have tmux; then
+    fail "tmux is not installed."
+    say "The session needs tmux. Install it?"
+    # shellcheck disable=SC2046
+    pkg_install $(sys_pkgs tmux) || true
+    if ! have tmux; then
+      [[ $DRY_RUN -eq 1 ]] || return 1
+      note "A dry run goes on without tmux."
+    fi
+  fi
+  if have tmux; then
+    ver=$(session_tmux_version)
+    if [[ -z $ver ]]; then note "tmux version not understood."
+    elif ! ver_ge "$ver" "$SESSION_TMUX_MIN"; then fail "tmux $ver is too old. It needs $SESSION_TMUX_MIN."; return 1
+    fi
+  fi
+  name=$(session_name)
+  if have tmux && tmx has-session -t "=$name" 2>/dev/null; then
+    note "The session was up already."
+    if ! session_made "$name"; then
+      fail "The session is half made."
+      say "Close it with --session-close."
+      return 1
+    fi
+    session_refresh "$name"
+  else
+    session_opening "$name"
+    if [[ $DRY_RUN -eq 1 ]]; then
+      trun "${S_CMD[@]}"
+    elif ! out=$(tmx "${S_CMD[@]}" 2>&1); then
+      if [[ $out == *"duplicate session"* ]]; then
+        note "The session was up already."
+      else
+        fail "The session did not start."
+        [[ -n $out ]] && say40 "tmux said: $out"
+        return 1
+      fi
+    else
+      log "run: tmux -L $SESSION_SOCKET -f /dev/null ${S_CMD[*]}"
+      # The line a window shows when its program ends. tmux 3.4 and newer know it;
+      # an older tmux shows its own line instead.
+      tmx set-option -g remain-on-exit-format "Note: #{window_name} window ended." 2>/dev/null || true
+      pass "The session started."
+      say "Its name is $name."
+    fi
+    while IFS= read -r w; do say "$w: Ctrl+B then $(session_key "$w")."; done < <(session_windows_wanted)
+  fi
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    note "No terminal here to join it."
+    return 0
+  fi
+  say "Ctrl+B then k lists the keys."
+  say "Ctrl+B then d leaves. It runs on."
+  trun attach-session -t "=$name" || true
+  [[ $DRY_RUN -eq 1 ]] && return 0
+  session_left "$name"
+}
+
+# Said after you leave the session, so nothing runs on unseen.
+session_left() {
+  local name=$1
+  if tmx has-session -t "=$1" 2>/dev/null; then
+    note "You left. The session runs on."
+  else
+    note "The session is closed."
+  fi
+  session_running_report
+  say "Back in: station-setup.sh --session"
+}
+
+# A program in a window that is not a shell, or this script showing a window.
+session_busy() {
+  local name=$1 w cmd dead sh
+  sh=$(basename "${SHELL:-bash}")
+  while read -r w cmd dead; do
+    [[ $dead == 1 || $w == opening ]] && continue
+    case $cmd in bash | sh | dash | zsh | fish | "$sh") ;; *) printf '%s %s\n' "$w" "$cmd" ;; esac
+  done < <(tmx list-panes -s -t "=$name" -F '#{window_name} #{pane_current_command} #{pane_dead}' 2>/dev/null)
+}
+
+# Close the session. Refused while a window runs a program other than a shell,
+# since closing would hang it up. Services and programs started from a window
+# run on, and are named.
+session_close() {
+  local name busy w cmd
+  have tmux || { note "tmux is not installed. No session."; return 0; }
+  name=$(session_name)
+  if ! tmx has-session -t "=$name" 2>/dev/null; then
+    note "No station session is running."
+    return 0
+  fi
+  busy=$(session_busy "$name")
+  if [[ -n $busy ]]; then
+    while read -r w cmd; do fail "$w window runs ${cmd:0:10}."; done <<<"$busy"
+    note "Nothing was closed. End it first."
+    return 1
+  fi
+  trun kill-session -t "=$name" || { fail "The session did not close."; return 1; }
+  pass "The station session is closed."
+  session_running_report
+}
+
+# ---------------------------------------------------------------- inside the session's windows
+
+session_proc_running() { pgrep -x -u "$(id -u)" -- "$1" >/dev/null 2>&1; }
+
+# Say a line from outside, such as a log line, in pieces of 40 or fewer.
+say40() { printf '%s\n' "$*" | fold -s -w 40 | sed -e 's/ *$//'; log "$*"; }
+
+# A port this computer listens on, read from the socket table. Nothing connects to it.
+session_listening() { ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"; }
+
+# Programs that use the radio's sound card, other than the one named.
+session_sound_users() {
+  local self=$1 p
+  for p in xara direwolf; do
+    [[ $p == "$self" ]] && continue
+    systemctl --user is-active --quiet "$p" 2>/dev/null && echo "$p"
+  done
+  for p in wsjtx js8call fldigi; do
+    [[ $p == "$self" ]] && continue
+    session_proc_running "$p" && prog_short "$p"
+  done
+  return 0
+}
+
+session_window_head() {
+  [[ -t 1 ]] && have clear && clear
+  say "$1 window: $(session_what "$1")."
+  say "Checked at $(date +%H:%M)."
+}
+
+session_window_foot() {
+  say "Enter: check again."
+  say "Ctrl+B then l: the windows."
+}
+
+# A window for a service: its state from the service manager, and its log.
+session_show_service() {
+  local w=$1 unit state port
+  unit=$(session_unit "$w")
+  session_window_head "$w"
+  if ! user_services_ok; then
+    note "No user services here."
+    say "Its state cannot be read."
+  else
+    state=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+    case $state in
+      active) pass "$unit is running." ;;
+      inactive) note "$unit is stopped." ;;
+      failed) fail "$unit has failed." ;;
+      activating | reloading) note "$unit is starting." ;;
+      *) note "$unit: state not known." ;;
+    esac
+  fi
+  case $w in
+    rig)
+      say40 "Radio: ${P_RIG_NAME:-not chosen}"
+      if session_listening "$P_RIG_PORT"; then say "Port $P_RIG_PORT is open."; else say "Port $P_RIG_PORT is not open."; fi
+      say "It never transmits by itself." ;;
+    xara)
+      say40 "xara: $(xara_status)"
+      if session_listening 8300; then say "Port 8300 is open."; else say "Port 8300 is not open."; fi
+      [[ $state == active ]] && note "xara can transmit while it runs." ;;
+    pat)
+      port=$(grep -oE 'localhost:[0-9]+' "$UNIT_DIR/pat-web.service" 2>/dev/null | head -n 1 || true)
+      if [[ -n $port ]]; then say "Web page: http://$port"; else say "Pat's web page is off."; fi
+      say40 "Pat: $(pat_status)"
+      say "Pat sends only when you connect." ;;
+    direwolf)
+      if session_listening 8001; then say "KISS port 8001 is open."; else say "KISS port 8001 is not open."; fi
+      if [[ $state == active ]]; then note "Direwolf can transmit."
+      else say "To start it, use the setup's menu."; fi ;;
+  esac
+  if user_services_ok; then
+    say "Its log, newest last:"
+    local line n=0
+    while IFS= read -r line; do say40 "$line"; n=$((n + 1)); done < <(journalctl --user -u "$unit" -n 4 --no-pager -o cat 2>/dev/null || true)
+    [[ $n -gt 0 ]] || say "Nothing in its log."
+  fi
+  session_window_foot
+}
+
+# A window for a desktop program: whether it runs, and a way to start it.
+session_show_gui() {
+  local w=$1
+  session_window_head "$w"
+  if ! prog_installed "$w"; then
+    note "$(prog_short "$w") is not installed."
+  elif session_proc_running "$w"; then
+    pass "$(prog_short "$w") is running."
+    say "Use it in its own desktop window."
+    say "Close it there, not from here."
+  else
+    note "$(prog_short "$w") is not running."
+    say "s, then Enter: start it."
+  fi
+  if [[ -n $P_RIG_MODEL ]] && user_services_ok && ! systemctl --user is-active --quiet rigctld 2>/dev/null; then
+    note "Rig control is stopped."
+  fi
+  session_window_foot
+}
+
+# Start a desktop program, detached, so it runs on when the session closes.
+session_start_gui() {
+  local w=$1 users u envs=() logf
+  prog_installed "$w" || { note "$(prog_short "$w") is not installed."; return 0; }
+  if session_proc_running "$w"; then note "$(prog_short "$w") is running already."; return 0; fi
+  if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]]; then
+    fail "No desktop here to show it."
+    say "Start it from the desktop instead."
+    return 0
+  fi
+  users=$(session_sound_users "$w")
+  if [[ -n $users ]]; then
+    while IFS= read -r u; do note "$u may hold the sound card."; done <<<"$users"
+    ask_yesno "Start anyway?" "Start anyway?" no || { say "Not started."; return 0; }
+  fi
+  if [[ $w == fldigi && $P_AUDIO != alsa && -n $P_CAPTURE ]]; then
+    envs=(env "PULSE_SOURCE=$P_CAPTURE" "PULSE_SINK=$P_PLAYBACK")
+  fi
+  logf="$LOG_DIR/$w-$(date +%Y%m%d-%H%M%S).log"
+  log "start: ${envs[*]} $w"
+  if have setsid; then
+    setsid -f "${envs[@]}" "$w" >"$logf" 2>&1 </dev/null
+  else
+    nohup "${envs[@]}" "$w" >"$logf" 2>&1 </dev/null &
+    disown || true
+  fi
+  sleep 2
+  if session_proc_running "$w"; then pass "$(prog_short "$w") started."
+  else fail "$(prog_short "$w") did not start."; say40 "Its log is in $LOG_DIR."; fi
+  return 0
+}
+
+session_window_shell() {
+  say "The shell window: a plain shell."
+  say "Ctrl+B then l: the windows."
+  say "Ctrl+B then k: the keys."
+  exec "${SHELL:-/bin/bash}"
+}
+
+# The program of each window but the shell. It prints only when it starts and
+# when you press Enter, so nothing speaks by itself.
+session_window() {
+  local w=$1 kind reply rc
+  case $w in
+    shell) session_window_shell ;;
+    rig | xara | pat | direwolf) kind=service ;;
+    wsjtx | js8call | fldigi) kind=gui ;;
+    *) fail "No window is called ${w:0:12}."; return 2 ;;
+  esac
+  # Ctrl+C here only draws the window again.
+  trap ':' INT
+  while true; do
+    "session_show_$kind" "$w"
+    reply=""
+    read -r -p "Choice, then Enter: " reply || { rc=$?; (( rc > 128 )) && continue; return 0; }
+    case ${reply,,} in
+      s) [[ $kind == gui ]] && session_start_gui "$w" && read -r -p "Enter: go on. " _ || true ;;
+    esac
+  done
+}
+
+session_menu() {
+  local choice
+  while true; do
+    choice=$(ask_menu "Station session" "One tmux session, with a window for each program set up here. Ctrl+B then a letter moves between them. Now: $(session_status)." \
+      open "Open the session, or go back to it" \
+      keys "Show the keys" \
+      close "Close the session" \
+      back "Back to the main menu") || break
+    case $choice in
+      open) [[ $UI != plain ]] && clear; session_open || true; pause ;;
+      keys) session_keys_text >"$TMP_DIR/keys.txt"; show_file "The session's keys" "$TMP_DIR/keys.txt" ;;
+      close)
+        if ask_yesno "Close the station session?" "Close the station session? It ends the shell and the status windows. Services, and programs you started from it, keep running." no; then
+          [[ $UI != plain ]] && clear
+          session_close || true
+          pause
+        fi ;;
+      back) break ;;
+    esac
+  done
+}
+
 # ---------------------------------------------------------------- the main flow
 
 # Questions for every chosen part first, then the installs, with the long
 # xara build last so the rest can run unattended. Parts: xara pat rig ft8
 # keyboard aprs tools.
 setup_parts() {
-  local parts=" $* " want_x=0 want_p=0 want_rig=0 progs=() id
+  local parts=" $* " want_x=0 want_p=0 want_rig=0 want_session=0 progs=() id
+  [[ $parts == *" session "* ]] && want_session=1
   [[ $parts == *" xara "* ]] && want_x=1
   [[ $parts == *" pat "* ]] && want_p=1
   [[ $parts == *" rig "* ]] && want_rig=1
@@ -2604,6 +3098,14 @@ setup_parts() {
     done
   fi
   if [[ " ${progs[*]} " == *" wsjtx "* ]]; then clock_check; fi
+  if [[ $want_session -eq 1 ]]; then
+    if have tmux; then pass "tmux is installed, for the station session."
+    else
+      # shellcheck disable=SC2046
+      pkg_install $(sys_pkgs tmux) || note "tmux did not install. The session needs it."
+    fi
+    note "To open the session: station-setup.sh --session, or the menu."
+  fi
   if [[ $want_x -eq 1 ]]; then
     show_msg "Building xara" "Now the long part: downloading and building xara. It takes several minutes, and needs nothing from you until it is done."
     xara_install_phase || note "xara's part did not finish. Run the setup again and choose xara."
@@ -2620,7 +3122,8 @@ choose_parts() {
     ft8 "WSJT-X and JS8Call, for FT8 and JS8" OFF \
     keyboard "fldigi, flrig and flmsg, for keyboard modes" OFF \
     aprs "Direwolf, for APRS and packet" OFF \
-    tools "CHIRP, CQRLog, gpredict and QSSTV" OFF) || return 1
+    tools "CHIRP, CQRLog, gpredict and QSSTV" OFF \
+    session "The station session, in tmux" OFF) || return 1
   parts=$(tr '\n' ' ' <<<"$picks")
   if [[ -z ${parts// /} ]]; then
     note "Nothing chosen."
@@ -2636,7 +3139,8 @@ first_run() {
 It installs and sets up ham radio programs on this computer:
 - xara, a modem that sends data over your radio, compatible with VARA;
 - Pat, the Winlink email program, which uses xara to send and fetch mail;
-- if you want them: rig control, WSJT-X and JS8Call, fldigi, Direwolf, CHIRP, CQRLog, gpredict and QSSTV.
+- if you want them: rig control, WSJT-X and JS8Call, fldigi, Direwolf, CHIRP, CQRLog, gpredict and QSSTV;
+- the station session: one tmux session with a window for each program, and fixed keys to move between them.
 
 They all share one station profile: your call sign, grid, radio and sound card, asked once.
 
@@ -2657,6 +3161,7 @@ main_menu() {
       pat "Pat, Winlink email: $ps" \
       rig "Rig control and clock: $(rig_status); clock $(clock_status)" \
       programs "More programs: $n of ${#PROGRAMS[@]} installed" \
+      session "Station session in tmux: $(session_status)" \
       setup "Set up again: choose parts, all questions" \
       status "Station status" \
       report "Save a report for helpers" \
@@ -2680,6 +3185,7 @@ main_menu() {
         if [[ -n $P_RIG_MODEL ]]; then rig_menu
         else setup_parts rig || true; pause; fi ;;
       programs) programs_menu ;;
+      session) session_menu ;;
       setup) choose_parts || true; pause ;;
       status) status_box ;;
       report) report_save ;;
@@ -2690,15 +3196,29 @@ main_menu() {
 
 # ---------------------------------------------------------------- go
 
+MODE=menu
+WINDOW_NAME=""
 for arg in "$@"; do
   case "$arg" in
     --plain) PLAIN=1 ;;
     --dry-run) DRY_RUN=1 ;;
+    --session) MODE=session ;;
+    --session-close) MODE=close ;;
+    # The program of a window inside the station session; not typed by hand.
+    --window=*) MODE=window WINDOW_NAME=${arg#--window=} ;;
     -h | --help) usage; exit 0 ;;
     --version) echo "$APP_NAME $VERSION"; exit 0 ;;
     *) echo "Unknown option: $arg. Try --help." >&2; exit 2 ;;
   esac
 done
+
+# The session's runs keep a log of their own, apart from the setup's logs.
+if [[ $MODE != menu ]]; then
+  LOG="$LOG_DIR/session-$(date +%Y%m%d).log"
+  SELF=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+fi
+# Inside a window: plain words, no colors, nothing to choose from a menu.
+[[ $MODE == window ]] && PLAIN=1
 
 if [[ $EUID -eq 0 ]]; then
   echo "Run this as your normal user, not root. It asks for sudo when it needs it." >&2
@@ -2718,8 +3238,15 @@ if [[ $PLAIN -eq 0 && -z "${NO_COLOR:-}" && -t 1 ]] && have tput && [[ $(tput co
   C_RED="$(tput setaf 1)" C_MAG="$(tput setaf 5)" C_BOLD="$(tput bold)" C_OFF="$(tput sgr0)"
 fi
 
-log "station-setup $VERSION on $OS_NAME ($OS_FAMILY), plain=$PLAIN dry_run=$DRY_RUN"
+log "station-setup $VERSION on $OS_NAME ($OS_FAMILY), plain=$PLAIN dry_run=$DRY_RUN mode=$MODE"
 profile_load
+
+case $MODE in
+  session) pick_ui; find_pat; [[ $DRY_RUN -eq 1 ]] && note "Dry run: nothing is changed."; session_open || exit 1; exit 0 ;;
+  close) pick_ui; session_close || exit 1; exit 0 ;;
+  window) UI=plain; find_pat; session_window "$WINDOW_NAME" || exit 1; exit 0 ;;
+esac
+
 pick_ui
 [[ $UI != plain ]] && clear
 banner
